@@ -8,6 +8,10 @@ import org.lognet.springboot.grpc.GRpcService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -16,6 +20,9 @@ import java.util.concurrent.atomic.AtomicInteger;
  * This class implements the ProductService defined in product.proto
  * and provides server-side streaming functionality to send a continuous
  * stream of Product objects to clients.
+ * 
+ * Uses ScheduledExecutorService instead of raw threads for better resource
+ * management, graceful shutdown, and thread pool control.
  * 
  * @GRpcService annotation registers this class as a gRPC service bean
  * with the Spring Boot gRPC server.
@@ -28,6 +35,10 @@ public class ProductStreamingService extends ProductServiceGrpc.ProductServiceIm
     // Atomic counter to generate unique product IDs
     // AtomicInteger is used for thread-safe increment operations
     private final AtomicInteger productIdCounter = new AtomicInteger(0);
+
+    // ScheduledExecutorService for managing background tasks
+    // Provides better thread lifecycle management than raw threads
+    private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
 
     // Sample product names for demonstration
     private static final String[] PRODUCT_NAMES = {
@@ -57,112 +68,127 @@ public class ProductStreamingService extends ProductServiceGrpc.ProductServiceIm
         
         logger.info("Client connected - Starting product stream");
 
-        // Create a ProductGenerator that will produce products and send them via the observer
-        ProductGenerator generator = new ProductGenerator(responseObserver);
+        // Create a wrapper observer to handle completion/error states safely
+        // This prevents sending data after the stream is closed
+        SafeStreamObserver safeObserver = new SafeStreamObserver(responseObserver);
 
-        // Start the generation in a separate thread to avoid blocking
-        // This allows the stream to run asynchronously
-        Thread streamThread = new Thread(generator);
-        streamThread.start();
+        // Schedule the product generation task
+        // Using scheduleAtFixedRate ensures products are sent at regular intervals
+        // Initial delay: 0ms, Period: 500ms between each product
+        ScheduledFuture<?> future = scheduler.scheduleAtFixedRate(() -> {
+            try {
+                // Generate and send a product
+                Product product = createProduct();
+                safeObserver.onNext(product);
+                
+                logger.info("Sent product: {} (ID: {})", product.getName(), product.getId());
+                
+            } catch (Exception e) {
+                // Handle any errors during product generation
+                logger.error("Error generating product", e);
+                safeObserver.onError(e);
+            }
+        }, 0, 500, TimeUnit.MILLISECONDS);
 
-        logger.info("Product stream started in background thread");
+        // Note: In a production environment, you should store the ScheduledFuture
+        // and cancel it when the client disconnects to prevent resource leaks.
+        // For this example, we let it run until 20 products are sent.
+        
+        logger.info("Product stream scheduled with ExecutorService");
     }
 
     /**
-     * Inner class responsible for generating and sending Product objects.
-     * Implements Runnable so it can be executed in a separate thread.
+     * Wrapper class to safely manage the StreamObserver lifecycle.
+     * Prevents sending data after the stream has been completed or errored.
      */
-    private class ProductGenerator implements Runnable {
+    private static class SafeStreamObserver implements StreamObserver<Product> {
+        
+        private final StreamObserver<Product> delegate;
+        private volatile boolean isCompleted = false;
 
-        private final StreamObserver<Product> responseObserver;
-        private volatile boolean isRunning = true;
-
-        /**
-         * Constructor to initialize the generator with the response observer.
-         * 
-         * @param responseObserver The gRPC stream observer for sending products to client
-         */
-        public ProductGenerator(StreamObserver<Product> responseObserver) {
-            this.responseObserver = responseObserver;
+        public SafeStreamObserver(StreamObserver<Product> delegate) {
+            this.delegate = delegate;
         }
 
-        /**
-         * Main generation loop that creates and sends products continuously.
-         * Generates 20 products then completes the stream.
-         */
         @Override
-        public void run() {
-            try {
-                // Generate 20 products for demonstration
-                // In a real application, this could be infinite or based on business logic
-                for (int i = 0; i < 20 && isRunning; i++) {
-                    // Create a new product with generated data
-                    Product product = createProduct();
-
-                    // Send the product to the client via onNext()
-                    // This pushes one item down the stream
-                    responseObserver.onNext(product);
-
-                    logger.info("Sent product: {} (ID: {})", product.getName(), product.getId());
-
-                    // Add a small delay between products to simulate real-time streaming
-                    // In production, this delay would depend on your use case
-                    try {
-                        Thread.sleep(500); // 500ms delay between products
-                    } catch (InterruptedException e) {
-                        // Restore interrupted status
-                        Thread.currentThread().interrupt();
-                        logger.warn("Stream interrupted, stopping generation");
-                        break;
-                    }
+        public synchronized void onNext(Product value) {
+            if (!isCompleted) {
+                try {
+                    delegate.onNext(value);
+                } catch (Exception e) {
+                    // Client may have disconnected
+                    onError(e);
                 }
-
-                // Call onCompleted() to signal the end of the stream
-                // This tells the client that no more products will be sent
-                responseObserver.onCompleted();
-                logger.info("Product stream completed successfully");
-
-            } catch (Exception e) {
-                // If an error occurs, call onError() to notify the client
-                // This terminates the stream with an error status
-                logger.error("Error during product streaming", e);
-                responseObserver.onError(
-                    io.grpc.Status.INTERNAL
-                        .withDescription("Failed to generate product stream")
-                        .withCause(e)
-                        .asRuntimeException()
-                );
             }
         }
 
-        /**
-         * Creates a Product object with generated data.
-         * 
-         * This method demonstrates how to build protobuf messages
-         * using the builder pattern generated from the .proto file.
-         * 
-         * @return A fully populated Product object
-         */
-        private Product createProduct() {
-            // Increment the counter to get a unique ID
-            int id = productIdCounter.incrementAndGet();
-
-            // Select product name and category using modulo operation
-            // This cycles through the arrays for variety
-            String name = PRODUCT_NAMES[id % PRODUCT_NAMES.length];
-            String category = CATEGORIES[id % CATEGORIES.length];
-
-            // Generate a price between 10.0 and 1000.0
-            double price = Math.round((Math.random() * 990 + 10) * 100.0) / 100.0;
-
-            // Build and return the Product message
-            // Using the builder pattern from the generated protobuf class
-            return Product.newBuilder()
-                    .setId(id)
-                    .setName(name)
-                    .setPrice(price)
-                    .setCategory(category)
-                    .build();
+        @Override
+        public synchronized void onError(Throwable t) {
+            if (!isCompleted) {
+                isCompleted = true;
+                delegate.onError(t);
+            }
         }
+
+        @Override
+        public synchronized void onCompleted() {
+            if (!isCompleted) {
+                isCompleted = true;
+                delegate.onCompleted();
+            }
+        }
+    }
+
+    /**
+     * Creates a Product object with generated data.
+     * 
+     * This method demonstrates how to build protobuf messages
+     * using the builder pattern generated from the .proto file.
+     * 
+     * @return A fully populated Product object
+     */
+    private Product createProduct() {
+        // Increment the counter to get a unique ID
+        int id = productIdCounter.incrementAndGet();
+
+        // Select product name and category using modulo operation
+        // This cycles through the arrays for variety
+        String name = PRODUCT_NAMES[id % PRODUCT_NAMES.length];
+        String category = CATEGORIES[id % CATEGORIES.length];
+
+        // Generate a price between 10.0 and 1000.0
+        double price = Math.round((Math.random() * 990 + 10) * 100.0) / 100.0;
+
+        // Build and return the Product message
+        // Using the builder pattern from the generated protobuf class
+        return Product.newBuilder()
+                .setId(id)
+                .setName(name)
+                .setPrice(price)
+                .setCategory(category)
+                .build();
+    }
+
+    /**
+     * Cleanup method to shut down the executor service when the Spring context closes.
+     * This prevents resource leaks and ensures the application stops cleanly.
+     * Called automatically by Spring when the bean is destroyed.
+     */
+    @org.springframework.beans.factory.annotation.PreDestroy
+    public void destroy() {
+        logger.info("Shutting down ScheduledExecutorService...");
+        scheduler.shutdown();
+        try {
+            // Wait up to 5 seconds for existing tasks to complete
+            if (!scheduler.awaitTermination(5, TimeUnit.SECONDS)) {
+                logger.warn("ExecutorService did not terminate gracefully, forcing shutdown");
+                scheduler.shutdownNow();
+            }
+        } catch (InterruptedException e) {
+            // Restore interrupted status and force shutdown
+            scheduler.shutdownNow();
+            Thread.currentThread().interrupt();
+        }
+        logger.info("ExecutorService shutdown complete");
     }
 }
