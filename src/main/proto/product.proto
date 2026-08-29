@@ -1,0 +1,26 @@
+syntax = "proto3";
+
+option java_multiple_files = true;
+option java_package = "com.example.grpcserver.proto";
+option java_outer_classname = "ProductProto";
+
+// Product message definition
+// This represents a single product item in our stream
+message Product {
+    int32 id = 1;           // Unique identifier for the product
+    string name = 2;        // Name of the product
+    double price = 3;       // Price of the product
+    string category = 4;    // Category the product belongs to
+}
+
+// Empty request message for initiating the stream
+// We use an empty message since we don't need any input parameters
+message ProductStreamRequest {}
+
+// Service definition for Product streaming
+service ProductService {
+    // Server-side streaming RPC
+    // The server sends a stream of Product messages to the client
+    // Client sends a single request and receives multiple responses
+    rpc GetProductStream(ProductStreamRequest) returns (stream Product);
+}
